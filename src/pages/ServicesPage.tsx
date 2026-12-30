@@ -133,7 +133,7 @@ export default function ServicesPage() {
                         <div className="text-right">
                           <span className="text-[10px] font-mono text-slate-500 block">STARTING AT</span>
                           <span className="font-display text-lg sm:text-xl font-bold text-[#89AACC]">
-                            ₦{srv.draftPriceNgn.toLocaleString()}
+                            {srv.isPriceApproved ? '₦' + srv.approvedPriceNgn.toLocaleString() : 'Request quote'}
                           </span>
                           <span className="text-[10px] font-mono text-slate-400 block">
                             {srv.pricingType === 'hourly' ? '/ hour' : '/ track'}
@@ -224,10 +224,10 @@ export default function ServicesPage() {
                                   </div>
                                   <div>
                                     <div className="text-base font-bold font-mono text-[#89AACC]">
-                                      ₦{pkg.priceNgn.toLocaleString()}
+                                      {srv.isPriceApproved && pkg.isApproved ? '₦' + pkg.priceNgn.toLocaleString() : 'Request quote'}
                                     </div>
                                     <span className="text-[9px] font-mono text-slate-500 block">
-                                      Deposit: ₦{pkg.depositNgn.toLocaleString()}
+                                      {srv.isPriceApproved && pkg.isApproved && 'Deposit ₦' + pkg.depositNgn.toLocaleString()}
                                     </span>
                                   </div>
                                   <button

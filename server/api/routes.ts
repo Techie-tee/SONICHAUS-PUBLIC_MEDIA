@@ -4,8 +4,16 @@ import { GoogleGenAI } from '@google/genai';
 import { type DatabaseStore, SlotConflict, hashPassword } from '../db/store.ts';
 import { transact } from '../db/persistence.ts';
 import type { AdminUser } from '../db/types.ts';
+import { availability, releaseExpired, validDate } from './calendar.ts';
+import { checkout, paymentMode } from './paystack.ts';
+import { json, raw, urlencoded } from 'express';
 
 export const apiRouter = Router();
+// Signature validation requires the exact bytes Paystack sent.
+apiRouter.use('/paystack/webhook', raw({ type: 'application/json', inflate: false }));
+apiRouter.use(json());
+apiRouter.use(urlencoded({ extended: true }));
+apiRouter.use(checkout);
 
 type Reply = { status: number; body: unknown };
 function reply(status: number, body: unknown): Reply { return { status, body }; }
@@ -69,8 +77,8 @@ apiRouter.get('/settings', endpoint((_req, db) => {
     email: settings.email,
     socialHandle: settings.socialHandle,
     openingHours: settings.openingHours,
-    paystackPublicKey: settings.paystackPublicKey,
-    paystackTestMode: settings.paystackTestMode,
+    paymentMode: paymentMode(),
+    paystackTestMode: paymentMode() === 'test',
   });
 }));
 
@@ -178,100 +186,20 @@ apiRouter.put('/services/:id', adminEndpoint((req, db, admin) => {
 // ==========================================
 // 4. AVAILABILITY & CALENDAR
 // ==========================================
-const STANDARD_SLOTS = [
-  '09:00 - 11:00',
-  '11:30 - 13:30',
-  '14:00 - 16:00',
-  '16:30 - 18:30',
-  '19:00 - 21:00',
-  '21:30 - 01:30',
-];
-
 apiRouter.get('/availability', endpoint((req, db) => {
-  const date = req.query.date as string;
-  if (!date) return reply(400, { error: 'Date query param required (YYYY-MM-DD)' });
-
-  const bookings = db.get('bookings').filter((b) => b.date === date && b.bookingStatus !== 'cancelled');
-  const bookedSlots = bookings.map((b) => b.timeSlot);
-
-  const slotStatus = STANDARD_SLOTS.map((slot) => ({
-    timeSlot: slot,
-    available: !bookedSlots.includes(slot),
-  }));
-
-  return reply(200, { date, slots: slotStatus });
+  const { date, packageId } = req.query;
+  if (!validDate(date)) return reply(400, { error: 'Invalid session date.' });
+  const pkg = db.get('services').filter(s => s.isPublished)
+    .flatMap(s => s.packages).find(p => p.id === packageId);
+  if (packageId && !pkg) return reply(400, { error: 'Unknown package.' });
+  releaseExpired(db);
+  return reply(200, { date, slots: availability(db, date, pkg?.durationHours ?? 2) });
 }));
 
-// ==========================================
-// 5. BOOKINGS
-// ==========================================
-apiRouter.post('/bookings', endpoint((req, db) => {
-  const {
-    serviceId,
-    packageId,
-    date,
-    timeSlot,
-    clientName,
-    clientEmail,
-    clientPhone,
-    projectDetails,
-    termsAccepted,
-  } = req.body;
-
-  if (![serviceId, date, timeSlot, clientName, clientEmail, clientPhone].every(
-    value => typeof value === 'string' && value.trim()
-  )) {
-    return reply(400, { error: 'Missing required booking fields' });
-  }
-
-  if (!termsAccepted) {
-    return reply(400, { error: 'You must accept the booking policy and terms' });
-  }
-
-  // Check slot availability (Concurrency protection)
-  if (!db.checkSlotAvailable(date, timeSlot)) {
-    return reply(409, { error: 'This time slot is already reserved. Please select another slot.' });
-  }
-
-  const services = db.get('services');
-  const service = services.find((s) => s.id === serviceId);
-  if (!service) return reply(404, { error: 'Selected service not found' });
-
-  // Calculate price and deposit strictly on server
-  let selectedPkg = service.packages.find((p) => p.id === packageId);
-  if (!selectedPkg && service.packages.length > 0) {
-    selectedPkg = service.packages[0];
-  }
-
-  const durationHours = selectedPkg ? selectedPkg.durationHours : service.defaultDurationHours;
-  const priceNgn = selectedPkg ? selectedPkg.priceNgn : service.approvedPriceNgn;
-  const depositNgn = selectedPkg ? selectedPkg.depositNgn : Math.round(priceNgn * 0.5);
-
-  const newBooking = db.createBooking({
-    serviceId: service.id,
-    serviceName: service.title,
-    packageName: selectedPkg ? selectedPkg.name : service.title,
-    date,
-    timeSlot,
-    clientName,
-    clientEmail,
-    clientPhone,
-    projectDetails: projectDetails || '',
-    durationHours,
-    priceNgn,
-    depositNgn,
-    bookingStatus: 'pending_payment',
-    paymentStatus: 'unpaid',
-    termsAccepted: true,
-  });
-
-  return reply(201, {
-    message: 'Booking created. Proceed to payment.',
-    booking: newBooking,
-  });
-}));
+// Booking creation and payment verification are handled together by the checkout router.
 
 apiRouter.get('/bookings', adminEndpoint((req, db, admin) => {
+  releaseExpired(db);
   const status = req.query.status as string;
   let bookings = db.get('bookings');
   if (status) {
@@ -280,20 +208,30 @@ apiRouter.get('/bookings', adminEndpoint((req, db, admin) => {
   return reply(200, bookings);
 }));
 
-apiRouter.get('/bookings/:reference', endpoint((req, db) => {
+apiRouter.get('/bookings/:reference', adminEndpoint((req, db) => {
   const booking = db.get('bookings').find((b) => b.reference === req.params.reference);
   if (!booking) return reply(404, { error: 'Booking not found' });
   return reply(200, booking);
 }));
 
 apiRouter.patch('/bookings/:reference', adminEndpoint((req, db) => {
+  releaseExpired(db);
   const { bookingStatus, notes, date, timeSlot } = req.body;
   const booking = db.get('bookings').find((b) => b.reference === req.params.reference);
   if (!booking) return reply(404, { error: 'Booking not found' });
 
-  if (date && timeSlot && (date !== booking.date || timeSlot !== booking.timeSlot)) {
-    if (!db.checkSlotAvailable(date, timeSlot)) {
-      return reply(409, { error: 'Reschedule slot is already booked' });
+  if (bookingStatus && !['confirmed', 'completed', 'rescheduled', 'cancelled'].includes(bookingStatus)) {
+    return reply(400, { error: 'Invalid status' });
+  }
+  if (booking.paymentReference?.startsWith('SH-') && booking.paymentStatus === 'unpaid' &&
+      (date || timeSlot || (bookingStatus && bookingStatus !== 'cancelled'))) {
+    return reply(409, { error: 'Await Paystack verification or cancel the unpaid booking.' });
+  }
+  if (date || timeSlot || (booking.bookingStatus === 'cancelled' && bookingStatus && bookingStatus !== 'cancelled')) {
+    const day = date || booking.date;
+    if (!validDate(day) || !availability(db, day, booking.durationHours, booking.reference)
+      .some(s => s.timeSlot === (timeSlot || booking.timeSlot) && s.available)) {
+      return reply(409, { error: 'Reschedule slot is unavailable' });
     }
   }
 
@@ -305,117 +243,6 @@ apiRouter.patch('/bookings/:reference', adminEndpoint((req, db) => {
   });
 
   return reply(200, updated);
-}));
-
-// ==========================================
-// 6. PAYSTACK INTEGRATION
-// ==========================================
-apiRouter.post('/paystack/initialize', endpoint((req, db) => {
-  const { bookingReference, customerEmail, customerName, payFullAmount } = req.body;
-  if (!bookingReference || !customerEmail) {
-    return reply(400, { error: 'Booking reference and email required' });
-  }
-
-  const booking = db.get('bookings').find((b) => b.reference === bookingReference);
-  if (!booking) return reply(404, { error: 'Booking not found' });
-
-  const amountNgn = payFullAmount ? booking.priceNgn : booking.depositNgn;
-  const paystackRef = `SV_PSTK_${Date.now()}_${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
-
-  const payments = db.get('payments');
-  const transaction = {
-    reference: paystackRef,
-    bookingReference: booking.reference,
-    amountNgn,
-    customerEmail,
-    customerName: customerName || booking.clientName,
-    status: 'pending' as const,
-    paystackReference: paystackRef,
-    isTestMode: true,
-    createdAt: new Date().toISOString(),
-  };
-
-  payments.unshift(transaction);
-  db.set('payments', payments);
-  db.addAuditLog('PAYMENT_INITIATED', customerEmail, `Paystack checkout initialized for booking ${booking.reference}: ₦${amountNgn.toLocaleString()}`);
-
-  return reply(200, {
-    status: true,
-    message: 'Authorization URL created',
-    data: {
-      reference: paystackRef,
-      amount: amountNgn,
-      currency: 'NGN',
-      email: customerEmail,
-      bookingReference: booking.reference,
-      checkoutUrl: `/paystack-checkout?reference=${paystackRef}`,
-    },
-  });
-}));
-
-apiRouter.get('/paystack/verify/:reference', endpoint((req, db) => {
-  const { reference } = req.params;
-  const payments = db.get('payments');
-  const index = payments.findIndex((p) => p.reference === reference);
-  if (index === -1) return reply(404, { error: 'Payment transaction not found' });
-
-  const transaction = payments[index];
-  if (transaction.status === 'success') {
-    return reply(200, { status: true, message: 'Payment already verified', transaction });
-  }
-
-  // Mark payment success
-  transaction.status = 'success';
-  transaction.channel = 'card';
-  transaction.paidAt = new Date().toISOString();
-  payments[index] = transaction;
-  db.set('payments', payments);
-
-  // Update booking status
-  const booking = db.get('bookings').find((b) => b.reference === transaction.bookingReference);
-  if (booking) {
-    const isFull = transaction.amountNgn >= booking.priceNgn;
-    db.updateBooking(booking.reference, {
-      paymentStatus: isFull ? 'fully_paid' : 'deposit_paid',
-      bookingStatus: 'confirmed',
-      paymentReference: transaction.reference,
-    });
-  }
-
-  db.addAuditLog('PAYMENT_VERIFIED', transaction.customerEmail, `Payment ${reference} verified for booking ${transaction.bookingReference}`);
-
-  return reply(200, {
-    status: true,
-    message: 'Payment verified successfully',
-    transaction,
-  });
-}));
-
-apiRouter.post('/paystack/webhook', endpoint((req, db) => {
-  const event = req.body;
-  if (!event || !event.data || !event.data.reference) {
-    return reply(400, { error: 'Invalid webhook payload' });
-  }
-
-  const { reference } = event.data;
-  const payments = db.get('payments');
-  const transaction = payments.find((p) => p.reference === reference);
-
-  if (transaction) {
-    transaction.status = 'success';
-    transaction.paidAt = new Date().toISOString();
-    db.set('payments', payments);
-
-    if (transaction.bookingReference) {
-      db.updateBooking(transaction.bookingReference, {
-        bookingStatus: 'confirmed',
-        paymentStatus: 'deposit_paid',
-        paymentReference: reference,
-      });
-    }
-  }
-
-  return reply(200, { received: true });
 }));
 
 // ==========================================
@@ -548,7 +375,13 @@ apiRouter.patch('/enquiries/:id', adminEndpoint((req, db, admin) => {
 
 // ==========================================
 // 11. CHATBOT KNOWLEDGE BASE & AI QUERY
-// ==========================================
+// Older databases include a fixed 50% figure that conflicts with package pricing.
+function packageTerms(item: { id: string; answer: string }) {
+  return item.id === 'cb_payment_methods' && item.answer.includes('50%')
+    ? 'Choose the deposit displayed for your package or pay in full. Paystack shows the available payment methods. Your session is confirmed after payment verification.'
+    : item.answer;
+}
+
 apiRouter.post('/chatbot/query', endpoint(async (req, db) => {
   const { query } = req.body;
   if (!query || typeof query !== 'string') {
@@ -565,7 +398,7 @@ apiRouter.post('/chatbot/query', endpoint(async (req, db) => {
 
   if (matched) {
     return reply(200, {
-      answer: matched.answer,
+      answer: packageTerms(matched),
       category: matched.category,
       suggestions: ['Book a Session', 'View Equipment', 'Studio Tour', 'WhatsApp Support'],
     });
@@ -618,7 +451,7 @@ Encourage booking a session or reaching out on WhatsApp. Do not make up unverifi
 // Public FAQ endpoint for Landing Page Accordion
 apiRouter.get('/faqs', endpoint((_req, db) => {
   const allKnowledge = db.get('chatbotKnowledge') || [];
-  const published = allKnowledge.filter((k) => k.isPublished);
+  const published = allKnowledge.filter(k => k.isPublished).map(k => ({ ...k, answer: packageTerms(k) }));
   const categories = Array.from(new Set(published.map((k) => k.category)));
   return reply(200, {
     faqs: published,
@@ -635,13 +468,14 @@ apiRouter.get('/chatbot/knowledge', adminEndpoint((_req, db, admin) => {
 // 12. ADMIN METRICS & AUDIT LOGS
 // ==========================================
 apiRouter.get('/admin/metrics', adminEndpoint((_req, db, admin) => {
+  releaseExpired(db);
   const bookings = db.get('bookings');
   const payments = db.get('payments');
   const enquiries = db.get('enquiries');
   const equipment = db.get('equipment');
 
   const totalRevenue = payments
-    .filter((p) => p.status === 'success')
+    .filter(p => p.status === 'success' && p.isTestMode === false && p.reference.startsWith('SH-'))
     .reduce((sum, p) => sum + p.amountNgn, 0);
 
   const confirmedBookings = bookings.filter((b) => b.bookingStatus === 'confirmed').length;

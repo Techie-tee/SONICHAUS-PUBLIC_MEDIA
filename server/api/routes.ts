@@ -1,54 +1,67 @@
-import { Router } from 'express';
-import type { Request, Response, NextFunction } from 'express';
-import crypto from 'crypto';
+import { Router, type Request, type RequestHandler } from 'express';
+import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
-import { db, hashPassword } from '../db/store.ts';
+import { type DatabaseStore, SlotConflict, hashPassword } from '../db/store.ts';
+import { transact } from '../db/persistence.ts';
+import type { AdminUser } from '../db/types.ts';
 
 export const apiRouter = Router();
 
-// In-memory session store for admin tokens
-const activeSessions = new Map<string, { email: string; role: string; expiresAt: number }>();
+type Reply = { status: number; body: unknown };
+function reply(status: number, body: unknown): Reply { return { status, body }; }
 
-function generateSessionToken(email: string, role: string): string {
-  const token = `sv_sess_${crypto.randomBytes(24).toString('hex')}`;
-  // 24 hour expiry
-  activeSessions.set(token, { email, role, expiresAt: Date.now() + 24 * 60 * 60 * 1000 });
-  return token;
+function bearer(req: Request) {
+  return req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1] ?? '';
 }
 
-// Authentication middleware
-function requireAdmin(req: Request, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Unauthorized: Admin session required' });
-  }
+function endpoint(handler: (req: Request, db: DatabaseStore) => Reply | Promise<Reply>): RequestHandler {
+  return async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+      const result = await transact(db => handler(req, db));
+      res.status(result.status).json(result.body);
+    } catch (error) {
+      if (error instanceof SlotConflict) {
+        res.status(409).json({ error: 'This time slot is already reserved.' });
+        return;
+      }
+      console.error('Studio transaction failed', error instanceof Error ? error.name : 'unknown');
+      res.status(503).json({ error: 'Studio database unavailable. Please retry.' });
+    }
+  };
+}
 
-  const token = authHeader.split(' ')[1];
-  const session = activeSessions.get(token);
-  if (!session || session.expiresAt < Date.now()) {
-    if (session) activeSessions.delete(token);
-    return res.status(401).json({ error: 'Session expired or invalid' });
-  }
+function adminEndpoint(handler: (req: Request, db: DatabaseStore, admin: AdminUser) => Reply) {
+  return endpoint((req, db) => {
+    const admin = db.session(bearer(req));
+    return admin ? handler(req, db, admin) : reply(401, { error: 'Admin session required' });
+  });
+}
 
-  (req as any).adminUser = session;
-  next();
+function validPassword(user: AdminUser, password: string) {
+  const encoded = process.env.STUDIO_ADMIN_SCRYPT;
+  if (!encoded) return !process.env.VERCEL && user.passwordHash === hashPassword(password);
+  const [salt, digest] = encoded.split('.');
+  if (!salt || !/^[a-f0-9]{128}$/.test(digest)) return false;
+  return crypto.timingSafeEqual(crypto.scryptSync(password, salt, 64), Buffer.from(digest, 'hex'));
 }
 
 // ==========================================
 // 1. HEALTH & SETTINGS
 // ==========================================
-apiRouter.get('/health', (_req, res) => {
-  res.json({
+apiRouter.get('/health', endpoint((_req, db) => {
+  return reply(200, {
     status: 'ok',
+    database: { engine: 'sqlite', ...db.info() },
     studio: 'SONICVAULT STUDIOS',
     environment: process.env.NODE_ENV || 'development',
     timestamp: new Date().toISOString(),
   });
-});
+}));
 
-apiRouter.get('/settings', (_req, res) => {
+apiRouter.get('/settings', endpoint((_req, db) => {
   const settings = db.get('siteSettings');
-  res.json({
+  return reply(200, {
     studioName: settings.studioName,
     address: settings.address,
     phone: settings.phone,
@@ -59,30 +72,30 @@ apiRouter.get('/settings', (_req, res) => {
     paystackPublicKey: settings.paystackPublicKey,
     paystackTestMode: settings.paystackTestMode,
   });
-});
+}));
 
 // ==========================================
 // 2. ADMIN AUTH
 // ==========================================
-apiRouter.post('/auth/login', (req, res) => {
+apiRouter.post('/auth/login', endpoint((req, db) => {
   const { email, password } = req.body;
-  if (!email || !password) {
-    return res.status(400).json({ error: 'Email and password are required' });
+  if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
+    return reply(400, { error: 'Email and password are required' });
   }
 
   const adminUsers = db.get('adminUsers');
   const user = adminUsers.find((u) => u.email.toLowerCase() === email.toLowerCase());
-  const hashed = hashPassword(password);
 
-  if (!user || user.passwordHash !== hashed) {
+
+  if (!user || !validPassword(user, password)) {
     db.addAuditLog('AUTH_FAILED', email, 'Failed admin login attempt');
-    return res.status(401).json({ error: 'Invalid admin credentials' });
+    return reply(401, { error: 'Invalid admin credentials' });
   }
 
-  const token = generateSessionToken(user.email, user.role);
+  const token = db.startSession(user);
   db.addAuditLog('AUTH_SUCCESS', user.email, 'Admin logged in');
 
-  res.json({
+  return reply(200, {
     token,
     user: {
       id: user.id,
@@ -91,15 +104,15 @@ apiRouter.post('/auth/login', (req, res) => {
       role: user.role,
     },
   });
-});
+}));
 
-apiRouter.get('/auth/me', requireAdmin, (req, res) => {
-  const session = (req as any).adminUser;
+apiRouter.get('/auth/me', adminEndpoint((req, db, admin) => {
+  const session = admin;
   const adminUsers = db.get('adminUsers');
   const user = adminUsers.find((u) => u.email.toLowerCase() === session.email.toLowerCase());
-  if (!user) return res.status(404).json({ error: 'User not found' });
+  if (!user) return reply(404, { error: 'User not found' });
 
-  res.json({
+  return reply(200, {
     user: {
       id: user.id,
       email: user.email,
@@ -107,37 +120,33 @@ apiRouter.get('/auth/me', requireAdmin, (req, res) => {
       role: user.role,
     },
   });
-});
+}));
 
-apiRouter.post('/auth/logout', (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.split(' ')[1];
-    activeSessions.delete(token);
-  }
-  res.json({ message: 'Logged out successfully' });
-});
+apiRouter.post('/auth/logout', endpoint((req, db) => {
+  db.logout(bearer(req));
+  return reply(200, { message: 'Logged out successfully' });
+}));
 
 // ==========================================
 // 3. SERVICES & PRICING
 // ==========================================
-apiRouter.get('/services', (_req, res) => {
+apiRouter.get('/services', endpoint((_req, db) => {
   const services = db.get('services');
-  res.json(services);
-});
+  return reply(200, services);
+}));
 
-apiRouter.get('/services/:id', (req, res) => {
+apiRouter.get('/services/:id', endpoint((req, db) => {
   const services = db.get('services');
   const service = services.find((s) => s.id === req.params.id || s.slug === req.params.id);
-  if (!service) return res.status(404).json({ error: 'Service not found' });
-  res.json(service);
-});
+  if (!service) return reply(404, { error: 'Service not found' });
+  return reply(200, service);
+}));
 
 // Admin price approval
-apiRouter.post('/services/:id/approve-pricing', requireAdmin, (req, res) => {
+apiRouter.post('/services/:id/approve-pricing', adminEndpoint((req, db, admin) => {
   const services = db.get('services');
   const index = services.findIndex((s) => s.id === req.params.id);
-  if (index === -1) return res.status(404).json({ error: 'Service not found' });
+  if (index === -1) return reply(404, { error: 'Service not found' });
 
   const service = services[index];
   service.isPriceApproved = true;
@@ -149,22 +158,22 @@ apiRouter.post('/services/:id/approve-pricing', requireAdmin, (req, res) => {
 
   services[index] = service;
   db.set('services', services);
-  db.addAuditLog('PRICE_APPROVED', (req as any).adminUser.email, `Pricing approved for service ${service.title}`);
+  db.addAuditLog('PRICE_APPROVED', admin.email, `Pricing approved for service ${service.title}`);
 
-  res.json({ message: 'Pricing approved successfully', service });
-});
+  return reply(200, { message: 'Pricing approved successfully', service });
+}));
 
-apiRouter.put('/services/:id', requireAdmin, (req, res) => {
+apiRouter.put('/services/:id', adminEndpoint((req, db, admin) => {
   const services = db.get('services');
   const index = services.findIndex((s) => s.id === req.params.id);
-  if (index === -1) return res.status(404).json({ error: 'Service not found' });
+  if (index === -1) return reply(404, { error: 'Service not found' });
 
   services[index] = { ...services[index], ...req.body };
   db.set('services', services);
-  db.addAuditLog('SERVICE_UPDATED', (req as any).adminUser.email, `Updated service ${services[index].title}`);
+  db.addAuditLog('SERVICE_UPDATED', admin.email, `Updated service ${services[index].title}`);
 
-  res.json(services[index]);
-});
+  return reply(200, services[index]);
+}));
 
 // ==========================================
 // 4. AVAILABILITY & CALENDAR
@@ -178,9 +187,9 @@ const STANDARD_SLOTS = [
   '21:30 - 01:30',
 ];
 
-apiRouter.get('/availability', (req, res) => {
+apiRouter.get('/availability', endpoint((req, db) => {
   const date = req.query.date as string;
-  if (!date) return res.status(400).json({ error: 'Date query param required (YYYY-MM-DD)' });
+  if (!date) return reply(400, { error: 'Date query param required (YYYY-MM-DD)' });
 
   const bookings = db.get('bookings').filter((b) => b.date === date && b.bookingStatus !== 'cancelled');
   const bookedSlots = bookings.map((b) => b.timeSlot);
@@ -190,13 +199,13 @@ apiRouter.get('/availability', (req, res) => {
     available: !bookedSlots.includes(slot),
   }));
 
-  res.json({ date, slots: slotStatus });
-});
+  return reply(200, { date, slots: slotStatus });
+}));
 
 // ==========================================
 // 5. BOOKINGS
 // ==========================================
-apiRouter.post('/bookings', (req, res) => {
+apiRouter.post('/bookings', endpoint((req, db) => {
   const {
     serviceId,
     packageId,
@@ -209,22 +218,24 @@ apiRouter.post('/bookings', (req, res) => {
     termsAccepted,
   } = req.body;
 
-  if (!serviceId || !date || !timeSlot || !clientName || !clientEmail || !clientPhone) {
-    return res.status(400).json({ error: 'Missing required booking fields' });
+  if (![serviceId, date, timeSlot, clientName, clientEmail, clientPhone].every(
+    value => typeof value === 'string' && value.trim()
+  )) {
+    return reply(400, { error: 'Missing required booking fields' });
   }
 
   if (!termsAccepted) {
-    return res.status(400).json({ error: 'You must accept the booking policy and terms' });
+    return reply(400, { error: 'You must accept the booking policy and terms' });
   }
 
   // Check slot availability (Concurrency protection)
   if (!db.checkSlotAvailable(date, timeSlot)) {
-    return res.status(409).json({ error: 'This time slot is already reserved. Please select another slot.' });
+    return reply(409, { error: 'This time slot is already reserved. Please select another slot.' });
   }
 
   const services = db.get('services');
   const service = services.find((s) => s.id === serviceId);
-  if (!service) return res.status(404).json({ error: 'Selected service not found' });
+  if (!service) return reply(404, { error: 'Selected service not found' });
 
   // Calculate price and deposit strictly on server
   let selectedPkg = service.packages.find((p) => p.id === packageId);
@@ -254,35 +265,35 @@ apiRouter.post('/bookings', (req, res) => {
     termsAccepted: true,
   });
 
-  res.status(201).json({
+  return reply(201, {
     message: 'Booking created. Proceed to payment.',
     booking: newBooking,
   });
-});
+}));
 
-apiRouter.get('/bookings', requireAdmin, (req, res) => {
+apiRouter.get('/bookings', adminEndpoint((req, db, admin) => {
   const status = req.query.status as string;
   let bookings = db.get('bookings');
   if (status) {
     bookings = bookings.filter((b) => b.bookingStatus === status);
   }
-  res.json(bookings);
-});
+  return reply(200, bookings);
+}));
 
-apiRouter.get('/bookings/:reference', (req, res) => {
+apiRouter.get('/bookings/:reference', endpoint((req, db) => {
   const booking = db.get('bookings').find((b) => b.reference === req.params.reference);
-  if (!booking) return res.status(404).json({ error: 'Booking not found' });
-  res.json(booking);
-});
+  if (!booking) return reply(404, { error: 'Booking not found' });
+  return reply(200, booking);
+}));
 
-apiRouter.patch('/bookings/:reference', (req, res) => {
+apiRouter.patch('/bookings/:reference', adminEndpoint((req, db) => {
   const { bookingStatus, notes, date, timeSlot } = req.body;
   const booking = db.get('bookings').find((b) => b.reference === req.params.reference);
-  if (!booking) return res.status(404).json({ error: 'Booking not found' });
+  if (!booking) return reply(404, { error: 'Booking not found' });
 
   if (date && timeSlot && (date !== booking.date || timeSlot !== booking.timeSlot)) {
     if (!db.checkSlotAvailable(date, timeSlot)) {
-      return res.status(409).json({ error: 'Reschedule slot is already booked' });
+      return reply(409, { error: 'Reschedule slot is already booked' });
     }
   }
 
@@ -293,20 +304,20 @@ apiRouter.patch('/bookings/:reference', (req, res) => {
     ...(timeSlot && { timeSlot }),
   });
 
-  res.json(updated);
-});
+  return reply(200, updated);
+}));
 
 // ==========================================
 // 6. PAYSTACK INTEGRATION
 // ==========================================
-apiRouter.post('/paystack/initialize', (req, res) => {
+apiRouter.post('/paystack/initialize', endpoint((req, db) => {
   const { bookingReference, customerEmail, customerName, payFullAmount } = req.body;
   if (!bookingReference || !customerEmail) {
-    return res.status(400).json({ error: 'Booking reference and email required' });
+    return reply(400, { error: 'Booking reference and email required' });
   }
 
   const booking = db.get('bookings').find((b) => b.reference === bookingReference);
-  if (!booking) return res.status(404).json({ error: 'Booking not found' });
+  if (!booking) return reply(404, { error: 'Booking not found' });
 
   const amountNgn = payFullAmount ? booking.priceNgn : booking.depositNgn;
   const paystackRef = `SV_PSTK_${Date.now()}_${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
@@ -328,7 +339,7 @@ apiRouter.post('/paystack/initialize', (req, res) => {
   db.set('payments', payments);
   db.addAuditLog('PAYMENT_INITIATED', customerEmail, `Paystack checkout initialized for booking ${booking.reference}: ₦${amountNgn.toLocaleString()}`);
 
-  res.json({
+  return reply(200, {
     status: true,
     message: 'Authorization URL created',
     data: {
@@ -340,17 +351,17 @@ apiRouter.post('/paystack/initialize', (req, res) => {
       checkoutUrl: `/paystack-checkout?reference=${paystackRef}`,
     },
   });
-});
+}));
 
-apiRouter.get('/paystack/verify/:reference', (req, res) => {
+apiRouter.get('/paystack/verify/:reference', endpoint((req, db) => {
   const { reference } = req.params;
   const payments = db.get('payments');
   const index = payments.findIndex((p) => p.reference === reference);
-  if (index === -1) return res.status(404).json({ error: 'Payment transaction not found' });
+  if (index === -1) return reply(404, { error: 'Payment transaction not found' });
 
   const transaction = payments[index];
   if (transaction.status === 'success') {
-    return res.json({ status: true, message: 'Payment already verified', transaction });
+    return reply(200, { status: true, message: 'Payment already verified', transaction });
   }
 
   // Mark payment success
@@ -373,17 +384,17 @@ apiRouter.get('/paystack/verify/:reference', (req, res) => {
 
   db.addAuditLog('PAYMENT_VERIFIED', transaction.customerEmail, `Payment ${reference} verified for booking ${transaction.bookingReference}`);
 
-  res.json({
+  return reply(200, {
     status: true,
     message: 'Payment verified successfully',
     transaction,
   });
-});
+}));
 
-apiRouter.post('/paystack/webhook', (req, res) => {
+apiRouter.post('/paystack/webhook', endpoint((req, db) => {
   const event = req.body;
   if (!event || !event.data || !event.data.reference) {
-    return res.status(400).json({ error: 'Invalid webhook payload' });
+    return reply(400, { error: 'Invalid webhook payload' });
   }
 
   const { reference } = event.data;
@@ -404,22 +415,22 @@ apiRouter.post('/paystack/webhook', (req, res) => {
     }
   }
 
-  res.json({ received: true });
-});
+  return reply(200, { received: true });
+}));
 
 // ==========================================
 // 7. EQUIPMENT CATALOGUE
 // ==========================================
-apiRouter.get('/equipment', (req, res) => {
+apiRouter.get('/equipment', endpoint((req, db) => {
   const category = req.query.category as string;
   let equipment = db.get('equipment');
   if (category && category !== 'all') {
     equipment = equipment.filter((e) => e.category === category);
   }
-  res.json(equipment);
-});
+  return reply(200, equipment);
+}));
 
-apiRouter.post('/equipment', requireAdmin, (req, res) => {
+apiRouter.post('/equipment', adminEndpoint((req, db, admin) => {
   const equipment = db.get('equipment');
   const newItem = {
     ...req.body,
@@ -428,35 +439,35 @@ apiRouter.post('/equipment', requireAdmin, (req, res) => {
   };
   equipment.unshift(newItem);
   db.set('equipment', equipment);
-  db.addAuditLog('EQUIPMENT_ADDED', (req as any).adminUser.email, `Added equipment ${newItem.name}`);
-  res.status(201).json(newItem);
-});
+  db.addAuditLog('EQUIPMENT_ADDED', admin.email, `Added equipment ${newItem.name}`);
+  return reply(201, newItem);
+}));
 
-apiRouter.put('/equipment/:id', requireAdmin, (req, res) => {
+apiRouter.put('/equipment/:id', adminEndpoint((req, db, admin) => {
   const equipment = db.get('equipment');
   const index = equipment.findIndex((e) => e.id === req.params.id);
-  if (index === -1) return res.status(404).json({ error: 'Equipment not found' });
+  if (index === -1) return reply(404, { error: 'Equipment not found' });
   equipment[index] = { ...equipment[index], ...req.body };
   db.set('equipment', equipment);
-  res.json(equipment[index]);
-});
+  return reply(200, equipment[index]);
+}));
 
-apiRouter.delete('/equipment/:id', requireAdmin, (req, res) => {
+apiRouter.delete('/equipment/:id', adminEndpoint((req, db, admin) => {
   let equipment = db.get('equipment');
   equipment = equipment.filter((e) => e.id !== req.params.id);
   db.set('equipment', equipment);
-  res.json({ message: 'Equipment deleted' });
-});
+  return reply(200, { message: 'Equipment deleted' });
+}));
 
 // ==========================================
 // 8. TEAM PROFILES
 // ==========================================
-apiRouter.get('/team', (_req, res) => {
+apiRouter.get('/team', endpoint((_req, db) => {
   const team = db.get('team').filter((t) => t.isPublished);
-  res.json(team);
-});
+  return reply(200, team);
+}));
 
-apiRouter.post('/team', requireAdmin, (req, res) => {
+apiRouter.post('/team', adminEndpoint((req, db, admin) => {
   const team = db.get('team');
   const newMember = {
     ...req.body,
@@ -465,44 +476,44 @@ apiRouter.post('/team', requireAdmin, (req, res) => {
   };
   team.push(newMember);
   db.set('team', team);
-  res.status(201).json(newMember);
-});
+  return reply(201, newMember);
+}));
 
-apiRouter.put('/team/:id', requireAdmin, (req, res) => {
+apiRouter.put('/team/:id', adminEndpoint((req, db, admin) => {
   const team = db.get('team');
   const index = team.findIndex((t) => t.id === req.params.id);
-  if (index === -1) return res.status(404).json({ error: 'Team member not found' });
+  if (index === -1) return reply(404, { error: 'Team member not found' });
   team[index] = { ...team[index], ...req.body };
   db.set('team', team);
-  res.json(team[index]);
-});
+  return reply(200, team[index]);
+}));
 
 // ==========================================
 // 9. PORTFOLIO & PROJECTS
 // ==========================================
-apiRouter.get('/portfolio', (_req, res) => {
+apiRouter.get('/portfolio', endpoint((_req, db) => {
   const projects = db.get('projects').filter((p) => p.isPublished);
-  res.json(projects);
-});
+  return reply(200, projects);
+}));
 
-apiRouter.get('/portfolio/:id', (req, res) => {
+apiRouter.get('/portfolio/:id', endpoint((req, db) => {
   const project = db.get('projects').find((p) => p.id === req.params.id);
-  if (!project) return res.status(404).json({ error: 'Project not found' });
-  res.json(project);
-});
+  if (!project) return reply(404, { error: 'Project not found' });
+  return reply(200, project);
+}));
 
 // ==========================================
 // 10. ENQUIRIES (CONTACT)
 // ==========================================
-apiRouter.post('/enquiries', (req, res) => {
+apiRouter.post('/enquiries', endpoint((req, db) => {
   const { name, email, phone, serviceInterest, message } = req.body;
   if (!name || !email || !message) {
-    return res.status(400).json({ error: 'Name, email, and message are required' });
+    return reply(400, { error: 'Name, email, and message are required' });
   }
 
   const enquiries = db.get('enquiries');
   const newEnquiry = {
-    id: `enq_${Date.now()}`,
+    id: 'enq_' + crypto.randomUUID(),
     name,
     email,
     phone: phone || '',
@@ -516,32 +527,32 @@ apiRouter.post('/enquiries', (req, res) => {
   db.set('enquiries', enquiries);
   db.addAuditLog('ENQUIRY_RECEIVED', email, `New enquiry from ${name} (${serviceInterest})`);
 
-  res.status(201).json({
+  return reply(201, {
     message: 'Thank you. Your message has been received by SonicVault Studios.',
     enquiryId: newEnquiry.id,
   });
-});
+}));
 
-apiRouter.get('/enquiries', requireAdmin, (_req, res) => {
-  res.json(db.get('enquiries'));
-});
+apiRouter.get('/enquiries', adminEndpoint((_req, db, admin) => {
+  return reply(200, db.get('enquiries'));
+}));
 
-apiRouter.patch('/enquiries/:id', requireAdmin, (req, res) => {
+apiRouter.patch('/enquiries/:id', adminEndpoint((req, db, admin) => {
   const enquiries = db.get('enquiries');
   const enquiry = enquiries.find((e) => e.id === req.params.id);
-  if (!enquiry) return res.status(404).json({ error: 'Enquiry not found' });
+  if (!enquiry) return reply(404, { error: 'Enquiry not found' });
   if (req.body.status) enquiry.status = req.body.status;
   db.set('enquiries', enquiries);
-  res.json(enquiry);
-});
+  return reply(200, enquiry);
+}));
 
 // ==========================================
 // 11. CHATBOT KNOWLEDGE BASE & AI QUERY
 // ==========================================
-apiRouter.post('/chatbot/query', async (req, res) => {
+apiRouter.post('/chatbot/query', endpoint(async (req, db) => {
   const { query } = req.body;
   if (!query || typeof query !== 'string') {
-    return res.status(400).json({ error: 'Query text required' });
+    return reply(400, { error: 'Query text required' });
   }
 
   const normalized = query.toLowerCase().trim();
@@ -553,7 +564,7 @@ apiRouter.post('/chatbot/query', async (req, res) => {
   );
 
   if (matched) {
-    return res.json({
+    return reply(200, {
       answer: matched.answer,
       category: matched.category,
       suggestions: ['Book a Session', 'View Equipment', 'Studio Tour', 'WhatsApp Support'],
@@ -562,7 +573,7 @@ apiRouter.post('/chatbot/query', async (req, res) => {
 
   // Quick greetings
   if (normalized.includes('hello') || normalized.includes('hi') || normalized.includes('hey')) {
-    return res.json({
+    return reply(200, {
       answer: 'Welcome to SONICVAULT STUDIOS — where sound becomes art. 🎙️ Are you here to book a session, explore our services, discover our equipment, or listen to our work?',
       suggestions: ['Book a Session', 'View Services', 'Studio Location', 'Speak on WhatsApp'],
     });
@@ -571,7 +582,7 @@ apiRouter.post('/chatbot/query', async (req, res) => {
   // Server-side Gemini 2.5 Flash integration when GEMINI_API_KEY is configured
   if (process.env.GEMINI_API_KEY) {
     try {
-      const ai = new GoogleGenAI();
+      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
       const settings = db.get('siteSettings');
       const response = await ai.models.generateContent({
         model: 'gemini-2.5-flash',
@@ -586,7 +597,7 @@ Encourage booking a session or reaching out on WhatsApp. Do not make up unverifi
       });
 
       if (response.text) {
-        return res.json({
+        return reply(200, {
           answer: response.text.trim(),
           suggestions: ['Book a Session', 'Speak on WhatsApp', 'View Equipment', 'Studio Tour'],
           whatsappUrl: `https://wa.me/${settings.internationalWhatsApp || '2349015104502'}`,
@@ -597,33 +608,33 @@ Encourage booking a session or reaching out on WhatsApp. Do not make up unverifi
     }
   }
 
-  return res.json({
+  return reply(200, {
     answer: "I don't have verified information on that specific detail in our published vault guide. For bespoke requests or direct questions, please message our studio team immediately on WhatsApp at +2349015104502 or call 09015104502.",
     suggestions: ['Speak on WhatsApp', 'Book a Session', 'View Equipment'],
     whatsappUrl: 'https://wa.me/2349015104502',
   });
-});
+}));
 
 // Public FAQ endpoint for Landing Page Accordion
-apiRouter.get('/faqs', (_req, res) => {
+apiRouter.get('/faqs', endpoint((_req, db) => {
   const allKnowledge = db.get('chatbotKnowledge') || [];
   const published = allKnowledge.filter((k) => k.isPublished);
   const categories = Array.from(new Set(published.map((k) => k.category)));
-  res.json({
+  return reply(200, {
     faqs: published,
     categories,
     total: published.length,
   });
-});
+}));
 
-apiRouter.get('/chatbot/knowledge', requireAdmin, (_req, res) => {
-  res.json(db.get('chatbotKnowledge'));
-});
+apiRouter.get('/chatbot/knowledge', adminEndpoint((_req, db, admin) => {
+  return reply(200, db.get('chatbotKnowledge'));
+}));
 
 // ==========================================
 // 12. ADMIN METRICS & AUDIT LOGS
 // ==========================================
-apiRouter.get('/admin/metrics', requireAdmin, (_req, res) => {
+apiRouter.get('/admin/metrics', adminEndpoint((_req, db, admin) => {
   const bookings = db.get('bookings');
   const payments = db.get('payments');
   const enquiries = db.get('enquiries');
@@ -637,7 +648,7 @@ apiRouter.get('/admin/metrics', requireAdmin, (_req, res) => {
   const pendingBookings = bookings.filter((b) => b.bookingStatus === 'pending_payment' || b.bookingStatus === 'pending_review').length;
   const unreadEnquiries = enquiries.filter((e) => e.status === 'unread').length;
 
-  res.json({
+  return reply(200, {
     totalRevenueNgn: totalRevenue,
     confirmedBookings,
     pendingBookings,
@@ -646,8 +657,8 @@ apiRouter.get('/admin/metrics', requireAdmin, (_req, res) => {
     recentBookings: bookings.slice(0, 5),
     recentPayments: payments.slice(0, 5),
   });
-});
+}));
 
-apiRouter.get('/admin/audit-logs', requireAdmin, (_req, res) => {
-  res.json(db.get('auditLogs'));
-});
+apiRouter.get('/admin/audit-logs', adminEndpoint((_req, db, admin) => {
+  return reply(200, db.get('auditLogs'));
+}));

@@ -4,8 +4,8 @@ import { Lock, Mail, Key, AlertCircle, Sparkles, ShieldCheck } from 'lucide-reac
 import BrandLogo from '../../components/common/BrandLogo';
 
 export default function AdminLoginPage() {
-  const [email, setEmail] = useState('admin@sonicvault.com');
-  const [password, setPassword] = useState('SonicVault2026!');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const navigate = useNavigate();
@@ -86,17 +86,6 @@ export default function AdminLoginPage() {
                 placeholder="••••••••••••"
                 className="w-full bg-black/50 border border-white/15 rounded-xl pl-9 pr-4 py-2.5 text-white placeholder-slate-600 focus:outline-none focus:border-[#4E85BF] transition-colors"
               />
-            </div>
-          </div>
-
-          {/* Quick Demo Helper Chip */}
-          <div className="p-3 rounded-xl bg-white/5 border border-white/5 text-[11px] text-slate-400 space-y-1">
-            <div className="flex items-center gap-1.5 text-slate-300 font-medium">
-              <ShieldCheck className="w-3.5 h-3.5 text-[#89AACC]" />
-              <span>Provisioned Demo Credentials</span>
-            </div>
-            <div className="font-mono text-[10px] text-slate-400">
-              admin@sonicvault.com · SonicVault2026!
             </div>
           </div>
 

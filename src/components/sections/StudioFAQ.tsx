@@ -75,7 +75,7 @@ const FALLBACK_FAQS: StudioFAQItem[] = [
   {
     id: 'cb_payment_methods',
     question: 'What payment methods do you accept, and is a deposit required?',
-    answer: 'We accept secure payments via Paystack including Nigerian debit/credit cards, direct bank transfers, and USSD. A 50% deposit is required to lock your session on the calendar, with the balance settled before stem delivery.',
+    answer: 'We accept secure payments via Paystack including Nigerian debit/credit cards, direct bank transfers, and USSD. Choose the deposit displayed for your package or pay in full. Your session is confirmed after payment verification.',
     category: 'pricing',
     keywords: ['pay', 'payment', 'paystack', 'deposit', 'card', 'transfer', 'ussd'],
     actionType: 'booking',

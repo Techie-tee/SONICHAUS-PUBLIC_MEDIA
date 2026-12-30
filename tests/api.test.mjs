@@ -1,6 +1,7 @@
 import { test, describe, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { db, hashPassword } from '../server/db/store.ts';
+import { DatabaseStore, hashPassword } from '../server/db/store.ts';
+const db = new DatabaseStore();
 
 describe('SONICVAULT STUDIOS — Core Infrastructure & Security Tests', () => {
   test('1. Database Store initialized with verified Lekki Phase 1 settings', () => {

@@ -7,7 +7,8 @@ The build also checks the full TypeScript project. The tests use isolated databa
 ## Database
 
 The API uses SQLite. Locally it saves a development database to `data/studio.sqlite`.
-On Vercel, connect a **private** Blob store with a server-side `BLOB_READ_WRITE_TOKEN`.
+The `sonichaus-studios` project uses a dedicated **private** Vercel Blob store.
+Vercel supplies `BLOB_STORE_ID` and authenticates the app with its workload identity.
 The production and preview databases use separate keys, `studio/production.sqlite`
 and `studio/preview.sqlite`. Each starts from `data/database.json` once. Changing
 the seed or deploying a release does not replace an existing database. Keep the same
@@ -42,9 +43,14 @@ redeploy. Existing sessions expire independently. Payments remain in test mode.
 
 ## Deploying
 
-Deploy the complete checkout to the Vercel project `sonichaus-public-media`.
-Use the repository root, Node 24, `npm ci`, `npm run build` and the `dist` directory.
-The Vercel configuration serves the client and routes the API to `api/index.ts`.
-This release was built from the local changed files and the unchanged files from
-GitHub commit `7ca888254e93ddce27b6f20257ca0d9823e212de`. Deploying the original
-GitHub branch by itself would revert the persistence changes.
+Push to `main` in `Techie-tee/SONICHAUS-PUBLIC_MEDIA` to deploy to
+[sonichaus-studios.vercel.app](https://sonichaus-studios.vercel.app).
+The Vercel GitHub integration builds the repository root in the `sonichaus` team.
+It uses Node 24 and runs `npm run build`. Vercel serves `dist` and routes API
+requests to `api/index.ts`.
+
+Check the commit and build status in the
+[Vercel deployments dashboard](https://vercel.com/sonichaus/sonichaus-studios/deployments).
+After a release, check [/api/health](https://sonichaus-studios.vercel.app/api/health)
+and verify that the database ID is unchanged. The previous standalone deployment
+has separate storage and credentials and does not receive these updates.

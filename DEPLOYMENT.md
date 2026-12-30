@@ -39,7 +39,34 @@ Remove-Variable plain,pw
 ```
 
 Save only the verifier to the sensitive production environment variable and
-redeploy. Existing sessions expire independently. Payments remain in test mode.
+redeploy. Existing sessions expire independently.
+
+## Paystack
+
+On the sonichaus-studios project set PAYSTACK_SECRET_KEY as Sensitive for
+Production only. Use the activated merchant's live secret. Never put a payment
+secret in a VITE_ variable, source file, test fixture, screenshot or log.
+Set the live Paystack webhook to
+https://sonichaus-studios.vercel.app/api/paystack/webhook and the return URL to
+https://sonichaus-studios.vercel.app/book-session. If a webhook signing secret
+is active, set PAYSTACK_WEBHOOK_SECRET to its full value in Sensitive Production.
+Without it the endpoint expects the legacy x-paystack-signature. Redeploy after
+changing settings. Check /api/settings for paymentMode (configuration only).
+
+Only approved services and packages are eligible. Approve current amounts in
+the studio admin after checking prices and deposits. Holds expire after 20 minutes
+and are released on the next calendar, verification, booking or admin request.
+Review PAYMENT_REVIEW audit entries and the cancelled booking notes for late
+payments, then match the SH- reference in Paystack before arranging a new time
+or refund. Never treat a browser return alone as proof of payment.
+
+For sandbox testing use only a Paystack test secret in an isolated local or
+preview environment. Production rejects test keys and nonproduction rejects
+live keys. The local API reads process environment variables. Use the official
+[Paystack test guide](https://paystack.com/docs/payments/test-payments/) only
+in test mode. The automated checkout tests stub the provider and isolate SQLite.
+Inspect the verified receipt, admin calendar and Paystack dashboard after an
+authorized live purchase. Never send sample card data to live checkout.
 
 ## Deploying
 

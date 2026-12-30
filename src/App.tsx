@@ -1,9 +1,8 @@
 import { useState, useCallback } from 'react';
-import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, useNavigate, useLocation } from 'react-router-dom';
 import LoadingScreen from './components/loader/LoadingScreen';
 import Navbar from './components/layout/Navbar';
 import StudioFooter from './components/layout/StudioFooter';
-import BookingModal from './components/booking/BookingModal';
 import FloatingChatbot from './components/chat/FloatingChatbot';
 import FloatingWhatsApp from './components/chat/FloatingWhatsApp';
 import ScrollToTop from './components/common/ScrollToTop';
@@ -36,8 +35,7 @@ function AppLayout() {
     }
     return true;
   });
-  const [isBookingOpen, setIsBookingOpen] = useState(false);
-  const [selectedService, setSelectedService] = useState<string | undefined>(undefined);
+  const navigate = useNavigate();
   const location = useLocation();
 
   const handleLoadingComplete = useCallback(() => {
@@ -45,13 +43,8 @@ function AppLayout() {
   }, []);
 
   const handleOpenBooking = useCallback((serviceOrRoom?: string) => {
-    setSelectedService(serviceOrRoom);
-    setIsBookingOpen(true);
-  }, []);
-
-  const handleCloseBooking = useCallback(() => {
-    setIsBookingOpen(false);
-  }, []);
+    navigate('/book-session' + (serviceOrRoom ? '?service=' + encodeURIComponent(serviceOrRoom) : ''));
+  }, [navigate]);
 
   const isAdminRoute = location.pathname.startsWith('/admin');
 
@@ -101,13 +94,6 @@ function AppLayout() {
 
       {/* 5. Global Studio Footer */}
       {!isAdminRoute && <StudioFooter onOpenBooking={handleOpenBooking} />}
-
-      {/* 6. Quick Interactive Booking Modal Trigger */}
-      <BookingModal
-        isOpen={isBookingOpen}
-        onClose={handleCloseBooking}
-        initialRoomId={selectedService}
-      />
     </div>
   );
 }

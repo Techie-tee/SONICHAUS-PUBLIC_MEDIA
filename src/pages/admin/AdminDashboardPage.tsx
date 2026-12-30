@@ -384,6 +384,8 @@ export default function AdminDashboardPage() {
                       <span className="text-white font-bold block">Total: ₦{b.priceNgn.toLocaleString()}</span>
                       <span className="text-slate-400 block">Deposit: ₦{b.depositNgn.toLocaleString()}</span>
                       <span className="text-emerald-400 block uppercase">{b.paymentStatus.replace('_', ' ')}</span>
+                      {b.paymentReference && <span className="text-slate-400 break-all block">{b.paymentReference}</span>}
+                      {b.notes && <span className="text-amber-300 block">{b.notes}</span>}
                     </div>
                   </div>
 
@@ -396,7 +398,7 @@ export default function AdminDashboardPage() {
 
                   {/* Actions Bar */}
                   <div className="pt-2 flex flex-wrap items-center gap-2">
-                    {b.bookingStatus !== 'confirmed' && (
+                    {b.bookingStatus !== 'confirmed' && b.paymentStatus !== 'unpaid' && (
                       <button
                         onClick={() => handleUpdateBookingStatus(b.reference, 'confirmed')}
                         className="py-1.5 px-3 rounded-lg bg-emerald-600/20 border border-emerald-500/30 text-emerald-400 text-xs font-mono hover:bg-emerald-600/30 cursor-pointer"
@@ -404,7 +406,7 @@ export default function AdminDashboardPage() {
                         CONFIRM SESSION
                       </button>
                     )}
-                    {b.bookingStatus !== 'completed' && (
+                    {b.bookingStatus !== 'completed' && b.paymentStatus !== 'unpaid' && (
                       <button
                         onClick={() => handleUpdateBookingStatus(b.reference, 'completed')}
                         className="py-1.5 px-3 rounded-lg bg-[#4E85BF]/20 border border-[#4E85BF]/30 text-[#89AACC] text-xs font-mono hover:bg-[#4E85BF]/30 cursor-pointer"

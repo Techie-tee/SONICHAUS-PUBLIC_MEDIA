@@ -3,6 +3,13 @@ import { useSearchParams, Link } from 'react-router-dom';
 import { Calendar, Clock, CreditCard, CheckCircle2, AlertCircle, ArrowRight, ArrowLeft, ShieldCheck, Sparkles, MessageCircle, FileText, Check } from 'lucide-react';
 import { ServiceItem, ServicePackage, Booking } from '../types';
 
+type Receipt = {
+  booking: Pick<Booking, 'reference' | 'date' | 'timeSlot' | 'serviceName' | 'packageName' | 'paymentStatus' | 'priceNgn'>;
+  reference: string;
+  amountNgn: number;
+  testMode: boolean;
+};
+
 export default function BookingPage() {
   const [searchParams] = useSearchParams();
   const prefilledService = searchParams.get('service');
@@ -18,7 +25,7 @@ export default function BookingPage() {
   const [selectedPackage, setSelectedPackage] = useState<ServicePackage | null>(null);
 
   // Date & Availability states
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = new Date(Date.now() + 3600000).toISOString().slice(0, 10);
   const [selectedDate, setSelectedDate] = useState<string>(todayStr);
   const [availableSlots, setAvailableSlots] = useState<{ timeSlot: string; available: boolean }[]>([]);
   const [loadingSlots, setLoadingSlots] = useState(false);
@@ -35,59 +42,110 @@ export default function BookingPage() {
   const [payFullAmount, setPayFullAmount] = useState(false);
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
   const [bookingError, setBookingError] = useState<string | null>(null);
-  const [confirmedBooking, setConfirmedBooking] = useState<Booking | null>(null);
-  const [paymentTransactionRef, setPaymentTransactionRef] = useState<string | null>(null);
+  const reference = searchParams.get('reference') || searchParams.get('trxref');
+  const cancelled = searchParams.has('cancelled');
+  const [mode, setMode] = useState<'disabled' | 'live' | 'test'>('disabled');
+  const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const confirmedBooking = receipt?.booking;
+  const canPay = mode !== 'disabled' && selectedService?.isPriceApproved && selectedPackage?.isApproved;
 
-  // Paystack interactive checkout modal state (for test mode checkout simulation)
-  const [showPaystackModal, setShowPaystackModal] = useState(false);
-  const [paystackAuthData, setPaystackAuthData] = useState<any>(null);
-
-  // Load services from API
   useEffect(() => {
-    fetch('/api/services')
-      .then((res) => res.json())
-      .then((data: ServiceItem[]) => {
-        setServices(data);
-        setLoadingServices(false);
-        if (prefilledService) {
-          const match = data.find((s) => s.id === prefilledService || s.slug === prefilledService);
-          if (match) {
-            setSelectedService(match);
-            if (prefilledPackage && match.packages) {
-              const pkgMatch = match.packages.find((p) => p.id === prefilledPackage);
-              if (pkgMatch) setSelectedPackage(pkgMatch);
-            }
-          }
+    window.scrollTo(0, 0);
+    setBookingError(null);
+  }, [currentStep, attempt]);
+
+  useEffect(() => {
+    if (!reference) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    let timer: number | undefined;
+    async function check(count: number) {
+      try {
+        const response = await fetch('/api/paystack/verify/' + encodeURIComponent(reference!), { signal });
+        const result = await response.json();
+        if (signal.aborted) return;
+        if (!response.ok) throw new Error(result.error || 'Unable to check the payment yet.');
+        if (result.state === 'confirmed') {
+          setReceipt(result);
+          setCurrentStep(5);
+          return;
         }
-      })
-      .catch((err) => {
-        console.error('Failed to load services:', err);
-        setLoadingServices(false);
-      });
-  }, [prefilledService, prefilledPackage]);
+        if (result.state === 'review') throw new Error('Payment received after your reservation was released. Contact the studio to arrange a session or refund. Do not pay again.');
+        if (result.state === 'refunded') throw new Error('This payment was refunded.');
+        if (result.state === 'expired') throw new Error('Your checkout hold expired. If you were debited, please contact the studio before rebooking.');
+        if (!cancelled && count < 3) {
+          timer = window.setTimeout(() => check(count + 1), 3500);
+          return;
+        }
+        throw new Error((cancelled ? 'Checkout cancelled. ' : '') + 'Payment has not been confirmed. Unpaid slots are released after 20 minutes. If debited, recheck here before paying again.');
+      } catch (err) {
+        if (!signal.aborted) setBookingError(err instanceof Error ? err.message : 'Unable to check the payment yet.');
+      }
+    }
+    setCurrentStep(5);
+    setReceipt(null);
+    setBookingError(null);
+    check(0);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [reference, attempt, cancelled]);
 
-  // Load slot availability whenever selectedDate changes
   useEffect(() => {
-    if (!selectedDate) return;
+    if (reference) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setCurrentStep(1);
+    setLoadingServices(true);
+    Promise.all(['/api/services', '/api/settings'].map(async path => {
+      const res = await fetch(path, { signal });
+      if (!res.ok) throw new Error('Studio unavailable');
+      return res.json();
+    })).then(([data, settings]) => {
+      if (signal.aborted) return;
+      const published: ServiceItem[] = data.filter((s: ServiceItem) => s.isPublished);
+      setMode(['test', 'live'].includes(settings.paymentMode) ? settings.paymentMode : 'disabled');
+      setServices(published);
+      setLoadingServices(false);
+      const match = published.find(s => s.id === prefilledService || s.slug === prefilledService);
+      if (match) {
+        setSelectedService(match);
+        setSelectedPackage(match.packages.find(p => p.id === prefilledPackage) ?? match.packages[0]);
+        setCurrentStep(2);
+      }
+    }).catch(() => {
+      if (!signal.aborted) {
+        setLoadingServices(false);
+        setBookingError('Could not load the studio calendar. Please refresh to try again.');
+      }
+    });
+    return () => controller.abort();
+  }, [reference, prefilledService, prefilledPackage]);
+
+  useEffect(() => {
+    if (currentStep !== 2 || !selectedDate || !selectedPackage) return;
+    const controller = new AbortController();
+    setSelectedSlot('');
     setLoadingSlots(true);
-    fetch(`/api/availability?date=${selectedDate}`)
-      .then((res) => res.json())
-      .then((data) => {
-        setAvailableSlots(data.slots || []);
-        setLoadingSlots(false);
-        // Deselect if currently chosen slot is unavailable
-        if (selectedSlot) {
-          const slotItem = data.slots.find((s: any) => s.timeSlot === selectedSlot);
-          if (!slotItem || !slotItem.available) {
-            setSelectedSlot('');
-          }
-        }
+    const params = new URLSearchParams({ date: selectedDate, packageId: selectedPackage.id });
+    fetch('/api/availability?' + params, { signal: controller.signal })
+      .then(res => {
+        if (!res.ok) throw new Error();
+        return res.json();
       })
-      .catch((err) => {
-        console.error('Failed to load slots:', err);
+      .then(data => {
+        if (controller.signal.aborted) return;
+        setAvailableSlots(data.slots);
         setLoadingSlots(false);
+        setBookingError(null);
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setLoadingSlots(false);
+        setAvailableSlots([]);
+        setBookingError('Could not check availability. Please try again.');
       });
-  }, [selectedDate]);
+    return () => controller.abort();
+  }, [currentStep, selectedDate, selectedPackage]);
 
   // Handle service selection
   const handleSelectService = (srv: ServiceItem) => {
@@ -100,114 +158,38 @@ export default function BookingPage() {
     setCurrentStep(2);
   };
 
-  // Step 4: Submit booking and trigger Paystack initialization
-  const handleInitiateBookingAndPayment = async () => {
-    if (!selectedService || !selectedDate || !selectedSlot || !clientName || !clientEmail || !clientPhone) {
-      setBookingError('Please complete all required fields.');
-      return;
-    }
-    if (!termsAccepted) {
-      setBookingError('You must accept the studio booking and cancellation policy to proceed.');
-      return;
-    }
+  const calculatedPrice = selectedPackage?.priceNgn ?? 0;
+  const calculatedDeposit = selectedPackage?.depositNgn ?? 0;
+  const amountToPayNow = payFullAmount ? calculatedPrice : calculatedDeposit;
 
+  const handleInitiateBookingAndPayment = async () => {
+    if (!canPay || !selectedService || !selectedPackage || isProcessingPayment) return;
     setBookingError(null);
     setIsProcessingPayment(true);
-
     try {
-      // 1. Create Booking on Server (validates slots, calculates server pricing)
-      const bookingRes = await fetch('/api/bookings', {
+      const res = await fetch('/api/bookings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          serviceId: selectedService.id,
-          packageId: selectedPackage ? selectedPackage.id : undefined,
-          date: selectedDate,
-          timeSlot: selectedSlot,
-          clientName,
-          clientEmail,
-          clientPhone,
-          projectDetails,
-          termsAccepted: true,
+          serviceId: selectedService.id, packageId: selectedPackage.id, date: selectedDate,
+          timeSlot: selectedSlot, clientName: clientName.trim(), clientEmail: clientEmail.trim(),
+          clientPhone: clientPhone.trim(), projectDetails, termsAccepted, payFullAmount,
+          expectedAmountNgn: amountToPayNow,
         }),
       });
-
-      const bookingData = await bookingRes.json();
-      if (!bookingRes.ok) {
-        throw new Error(bookingData.error || 'Failed to create booking reservation');
-      }
-
-      const createdBooking: Booking = bookingData.booking;
-      setConfirmedBooking(createdBooking);
-
-      // 2. Initialize Paystack Transaction on Server
-      const paystackRes = await fetch('/api/paystack/initialize', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          bookingReference: createdBooking.reference,
-          customerEmail: clientEmail,
-          customerName: clientName,
-          payFullAmount,
-        }),
-      });
-
-      const paystackData = await paystackRes.json();
-      if (!paystackRes.ok) {
-        throw new Error(paystackData.error || 'Failed to initialize Paystack checkout');
-      }
-
-      setPaymentTransactionRef(paystackData.data.reference);
-      setPaystackAuthData(paystackData.data);
-      setShowPaystackModal(true);
-      setIsProcessingPayment(false);
-    } catch (err: any) {
-      setBookingError(err.message || 'An error occurred during booking creation.');
-      setIsProcessingPayment(false);
-    }
-  };
-
-  // Verify Paystack test payment on server
-  const handleVerifyTestPayment = async () => {
-    if (!paymentTransactionRef) return;
-    setIsProcessingPayment(true);
-
-    try {
-      const res = await fetch(`/api/paystack/verify/${paymentTransactionRef}`);
       const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error || 'Payment verification failed');
-      }
-
-      // Refresh booking record
-      if (confirmedBooking) {
-        const bRes = await fetch(`/api/bookings/${confirmedBooking.reference}`);
-        const bData = await bRes.json();
-        setConfirmedBooking(bData);
-      }
-
-      setShowPaystackModal(false);
-      setCurrentStep(5); // Confirmation screen
-    } catch (err: any) {
-      setBookingError(err.message || 'Payment verification error');
-    } finally {
+      if (!res.ok) throw new Error(data.error || 'Could not start checkout.');
+      const url = new URL(data.checkoutUrl);
+      if (url.origin !== 'https://checkout.paystack.com') throw new Error('Invalid checkout address.');
+      // Returning with the Back button should recheck this payment, never resubmit the order.
+      window.history.replaceState(null, '', '/book-session?reference=' + encodeURIComponent(data.reference));
+      window.location.assign(url.href);
+    } catch (err) {
+      setBookingError(err instanceof Error ? err.message : 'Unable to connect to Paystack.');
       setIsProcessingPayment(false);
+      window.scrollTo(0, 0);
     }
   };
-
-  // Price calculations from selected records
-  const calculatedPrice = selectedPackage
-    ? selectedPackage.priceNgn
-    : selectedService
-    ? selectedService.approvedPriceNgn
-    : 0;
-
-  const calculatedDeposit = selectedPackage
-    ? selectedPackage.depositNgn
-    : Math.round(calculatedPrice * 0.5);
-
-  const amountToPayNow = payFullAmount ? calculatedPrice : calculatedDeposit;
 
   return (
     <div className="min-h-screen bg-[#040609] text-slate-100 pt-28 pb-24 px-4 sm:px-6 lg:px-12 font-sans selection:bg-[#4E85BF] selection:text-white">
@@ -220,7 +202,7 @@ export default function BookingPage() {
           </div>
 
           <h1 className="font-display text-3xl sm:text-5xl font-extrabold tracking-tight text-white uppercase">
-            RESERVE THE VAULT.
+            {reference ? 'PAYMENT STATUS' : 'RESERVE THE VAULT.'}
           </h1>
 
           {/* Stepper Wizard Bar */}
@@ -252,11 +234,27 @@ export default function BookingPage() {
         </div>
 
         {bookingError && (
-          <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2.5">
+          <div role="alert" className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm flex items-start gap-2.5">
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
             <span>{bookingError}</span>
           </div>
         )}
+
+        {reference && !confirmedBooking && (
+          <div className="rounded-2xl border border-white/10 bg-white/5 p-6 space-y-4 text-sm" aria-live="polite">
+            {!bookingError && <p>Checking payment with Paystack…</p>}
+            <p className="break-all text-slate-300">Payment reference {reference}</p>
+            {bookingError && <button onClick={() => setAttempt(n => n + 1)} className="accent-gradient rounded-xl py-3 px-5">Check payment again</button>}
+            <div className="flex gap-5 underline"><Link to="/contact">Contact the studio</Link><a href="/book-session">View calendar</a></div>
+          </div>
+        )}
+        {!reference && !loadingServices && (mode === 'disabled' || (currentStep === 2 && !canPay)) && (
+          <p className="rounded-xl border border-white/15 p-4 text-sm bg-white/5">
+            {mode === 'disabled' ? 'Online payments are currently unavailable.' : 'This package is awaiting price approval.'}{' '}
+            <Link className="text-[#89AACC] underline" to="/contact">Contact the studio to book</Link>
+          </p>
+        )}
+        {!reference && mode === 'test' && <p className="text-amber-300">Test checkout only. No real payment or studio reservation.</p>}
 
         {/* ==================================================== */}
         {/* STEP 1: SELECT A SERVICE                             */}
@@ -304,7 +302,7 @@ export default function BookingPage() {
                         <div>
                           <span className="text-[10px] font-mono text-slate-500 block">STARTING AT</span>
                           <span className="font-mono text-base font-bold text-[#89AACC]">
-                            ₦{srv.draftPriceNgn.toLocaleString()}
+                            {srv.isPriceApproved ? '₦' + srv.approvedPriceNgn.toLocaleString() : 'Request quote'}
                           </span>
                         </div>
                         <span className="text-xs font-mono text-white flex items-center gap-1 group-hover:text-[#89AACC]">
@@ -368,10 +366,10 @@ export default function BookingPage() {
                         </div>
                         <div>
                           <span className="font-mono text-base font-bold text-[#89AACC]">
-                            ₦{pkg.priceNgn.toLocaleString()}
+                            {selectedService.isPriceApproved && pkg.isApproved ? '₦' + pkg.priceNgn.toLocaleString() : 'Request quote'}
                           </span>
                           <span className="text-[10px] font-mono text-slate-500 block">
-                            Deposit: ₦{pkg.depositNgn.toLocaleString()}
+                            {selectedService.isPriceApproved && pkg.isApproved && 'Deposit ₦' + pkg.depositNgn.toLocaleString()}
                           </span>
                         </div>
                       </div>
@@ -397,7 +395,7 @@ export default function BookingPage() {
                   className="w-full bg-black/60 border border-white/15 rounded-xl px-4 py-3 text-xs font-mono text-white focus:outline-none focus:border-[#4E85BF] transition-colors"
                 />
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Real-time slot availability for our Lekki Phase 1 tracking floor. Slots update instantly against existing confirmed sessions.
+                  Times are in Lagos (WAT). Choose a start at least 20 minutes ahead. Each slot covers your full package.
                 </p>
               </div>
 
@@ -431,7 +429,7 @@ export default function BookingPage() {
                         >
                           <div>{slot.timeSlot}</div>
                           <span className="text-[9px] block opacity-75">
-                            {slot.available ? 'AVAILABLE' : 'BOOKED'}
+                            {slot.available ? 'AVAILABLE' : 'UNAVAILABLE'}
                           </span>
                         </button>
                       );
@@ -450,7 +448,7 @@ export default function BookingPage() {
                 BACK
               </button>
               <button
-                disabled={!selectedSlot}
+                disabled={!canPay || !selectedSlot || loadingSlots || !selectedDate}
                 onClick={() => setCurrentStep(3)}
                 className="px-8 py-3 rounded-xl accent-gradient text-white text-xs font-bold tracking-wider uppercase disabled:opacity-40 hover:opacity-90 transition-opacity flex items-center gap-2 cursor-pointer shadow-lg"
               >
@@ -550,7 +548,7 @@ export default function BookingPage() {
                   <Link to="/booking-policy" target="_blank" className="text-[#89AACC] underline">
                     Booking and Cancellation Policy
                   </Link>{' '}
-                  and agree to the payment terms. Cancellations made at least 48 hours prior to session receive full deposit rollover.
+                  and the <Link to="/payment-policy" target="_blank" className="text-[#89AACC] underline">payment terms</Link>.
                 </label>
               </div>
             </div>
@@ -563,7 +561,7 @@ export default function BookingPage() {
                 BACK
               </button>
               <button
-                disabled={!clientName || !clientEmail || !clientPhone || !termsAccepted}
+                disabled={!clientName.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clientEmail.trim()) || clientPhone.replace(/\D/g, '').length < 7 || !termsAccepted}
                 onClick={() => setCurrentStep(4)}
                 className="px-8 py-3 rounded-xl accent-gradient text-white text-xs font-bold tracking-wider uppercase disabled:opacity-40 hover:opacity-90 transition-opacity flex items-center gap-2 cursor-pointer shadow-lg"
               >
@@ -584,7 +582,7 @@ export default function BookingPage() {
                 4. SESSION SUMMARY & CHECKOUT
               </h2>
               <button
-                onClick={() => setCurrentStep(3)}
+                disabled={isProcessingPayment} onClick={() => setCurrentStep(3)}
                 className="text-xs font-mono text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"
               >
                 <ArrowLeft className="w-3.5 h-3.5" /> EDIT DETAILS
@@ -621,6 +619,7 @@ export default function BookingPage() {
                     <span className="text-slate-400 font-mono">Artist:</span>
                     <span className="text-white">{clientName} ({clientPhone})</span>
                   </div>
+                  <div className="flex justify-between gap-2 py-1.5 break-all"><span>Email</span><span>{clientEmail}</span></div>
                 </div>
 
                 {/* Deposit vs Full Payment Switcher */}
@@ -631,14 +630,14 @@ export default function BookingPage() {
                   <div className="grid grid-cols-2 gap-2 text-xs font-mono">
                     <button
                       type="button"
-                      onClick={() => setPayFullAmount(false)}
+                      disabled={isProcessingPayment} onClick={() => setPayFullAmount(false)}
                       className={`p-3 rounded-lg border text-left cursor-pointer transition-all ${
                         !payFullAmount
                           ? 'bg-[#4E85BF]/20 border-[#4E85BF] text-white font-bold'
                           : 'bg-black/40 border-white/10 text-slate-400 hover:text-white'
                       }`}
                     >
-                      <div>Pay Deposit (50%)</div>
+                      <div>Pay Deposit</div>
                       <span className="text-sm font-bold text-[#89AACC] block mt-1">
                         ₦{calculatedDeposit.toLocaleString()}
                       </span>
@@ -646,7 +645,7 @@ export default function BookingPage() {
 
                     <button
                       type="button"
-                      onClick={() => setPayFullAmount(true)}
+                      disabled={isProcessingPayment} onClick={() => setPayFullAmount(true)}
                       className={`p-3 rounded-lg border text-left cursor-pointer transition-all ${
                         payFullAmount
                           ? 'bg-[#4E85BF]/20 border-[#4E85BF] text-white font-bold'
@@ -679,17 +678,17 @@ export default function BookingPage() {
                 <div className="space-y-2 text-xs text-slate-300">
                   <div className="flex items-center gap-2">
                     <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                    <span>256-bit SSL Paystack Encrypted Checkout</span>
+                    <span>Secure checkout hosted by Paystack</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-[#89AACC]" />
-                    <span>Instant Booking Confirmation Reference</span>
+                    <span>Slot held for 20 minutes during checkout</span>
                   </div>
                 </div>
 
                 <button
                   type="button"
-                  disabled={isProcessingPayment}
+                  disabled={!canPay || isProcessingPayment}
                   onClick={handleInitiateBookingAndPayment}
                   className="w-full py-4 rounded-xl accent-gradient text-white font-bold text-xs tracking-wider uppercase flex items-center justify-center gap-2 shadow-xl hover:opacity-90 transition-opacity disabled:opacity-50 cursor-pointer"
                 >
@@ -700,7 +699,7 @@ export default function BookingPage() {
                 </button>
 
                 <p className="text-[10px] text-center font-mono text-slate-400">
-                  Accepts Mastercard, Visa, Verve, Bank Transfer, and USSD.
+                  Balance after payment ₦{(calculatedPrice - amountToPayNow).toLocaleString()}. Your session is confirmed after verification.
                 </p>
               </div>
             </div>
@@ -710,7 +709,7 @@ export default function BookingPage() {
         {/* ==================================================== */}
         {/* STEP 5: BOOKING CONFIRMATION & REFERENCE             */}
         {/* ==================================================== */}
-        {currentStep === 5 && confirmedBooking && (
+        {currentStep === 5 && receipt && confirmedBooking && (
           <div className="p-8 sm:p-12 rounded-3xl bg-[#080b12] border border-emerald-500/40 text-center space-y-6 animate-in zoom-in-95 duration-300 shadow-2xl">
             <div className="w-16 h-16 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 mx-auto flex items-center justify-center shadow-lg">
               <Check className="w-8 h-8" />
@@ -718,14 +717,13 @@ export default function BookingPage() {
 
             <div className="space-y-2 max-w-lg mx-auto">
               <span className="text-xs font-mono text-emerald-400 tracking-widest uppercase block font-semibold">
-                SESSION RESERVATION CONFIRMED
+                {receipt.testMode ? 'TEST PAYMENT VERIFIED' : 'SESSION RESERVATION CONFIRMED'}
               </span>
               <h2 className="font-display text-3xl sm:text-4xl font-extrabold text-white">
-                WE'LL SEE YOU IN THE VAULT.
+                {receipt.testMode ? 'TEST CHECKOUT COMPLETE' : "WE'LL SEE YOU IN THE VAULT."}
               </h2>
               <p className="text-xs sm:text-sm text-slate-300">
-                Your session is locked in at SONICVAULT STUDIOS, Lekki Phase 1, Lagos. 
-                Our studio engineering director has been notified and the acoustic chain will be pre-patched prior to your arrival.
+                {confirmedBooking.packageName} · Lagos time (WAT). Save both references for your records.
               </p>
             </div>
 
@@ -747,6 +745,9 @@ export default function BookingPage() {
                 <span>Payment Status:</span>
                 <span className="text-emerald-400 uppercase font-bold">{confirmedBooking.paymentStatus.replace('_', ' ')}</span>
               </div>
+              <div className="flex justify-between gap-4"><span>Paid via Paystack</span><span>₦{receipt.amountNgn.toLocaleString()}</span></div>
+              <div className="flex justify-between gap-4"><span>Balance due</span><span>₦{(confirmedBooking.priceNgn - receipt.amountNgn).toLocaleString()}</span></div>
+              <p className="break-all text-slate-400">Payment reference {receipt.reference}</p>
             </div>
 
             {/* Direct Actions */}
@@ -770,76 +771,6 @@ export default function BookingPage() {
           </div>
         )}
 
-        {/* ==================================================== */}
-        {/* INTERACTIVE PAYSTACK TEST CHECKOUT MODAL             */}
-        {/* ==================================================== */}
-        {showPaystackModal && paystackAuthData && (
-          <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
-            <div className="w-full max-w-md bg-[#0a0f1a] border border-[#4E85BF]/60 rounded-2xl p-6 sm:p-8 space-y-6 shadow-2xl animate-in zoom-in-95 duration-200">
-              <div className="flex items-center justify-between border-b border-white/10 pb-4">
-                <div className="flex items-center gap-2">
-                  <div className="w-6 h-6 rounded-full bg-[#00C3F7] flex items-center justify-center text-black font-bold text-xs">
-                    P
-                  </div>
-                  <span className="font-display text-sm font-bold text-white tracking-wide">
-                    PAYSTACK CHECKOUT (TEST MODE)
-                  </span>
-                </div>
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20">
-                  SANDBOX
-                </span>
-              </div>
-
-              <div className="space-y-2 text-xs">
-                <div className="flex justify-between py-1 border-b border-white/5">
-                  <span className="text-slate-400 font-mono">Merchant:</span>
-                  <span className="font-bold text-white">SONICVAULT STUDIOS</span>
-                </div>
-                <div className="flex justify-between py-1 border-b border-white/5">
-                  <span className="text-slate-400 font-mono">Booking Ref:</span>
-                  <span className="font-bold text-[#89AACC]">{paystackAuthData.bookingReference}</span>
-                </div>
-                <div className="flex justify-between py-1 border-b border-white/5">
-                  <span className="text-slate-400 font-mono">Customer:</span>
-                  <span className="text-white">{paystackAuthData.email}</span>
-                </div>
-                <div className="flex justify-between py-1 border-b border-white/5">
-                  <span className="text-slate-400 font-mono">Amount Due:</span>
-                  <span className="font-bold text-lg text-emerald-400 font-mono">
-                    ₦{paystackAuthData.amount.toLocaleString()}
-                  </span>
-                </div>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-white/5 border border-white/10 text-[11px] text-slate-300 space-y-1">
-                <p className="font-semibold text-white">Simulated Payment Channel</p>
-                <p>
-                  Clicking below securely simulates Paystack's successful payment callback to{' '}
-                  <span className="text-[#89AACC]">/api/paystack/verify</span>, confirming the booking and updating payment state idempotently.
-                </p>
-              </div>
-
-              <div className="space-y-3">
-                <button
-                  type="button"
-                  disabled={isProcessingPayment}
-                  onClick={handleVerifyTestPayment}
-                  className="w-full py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs tracking-wider uppercase transition-colors shadow-lg cursor-pointer"
-                >
-                  {isProcessingPayment ? 'VERIFYING TRANSACTION...' : `AUTHORIZE ₦${paystackAuthData.amount.toLocaleString()} PAYMENT`}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowPaystackModal(false)}
-                  className="w-full py-2.5 rounded-xl bg-white/5 text-slate-400 hover:text-white text-xs font-mono transition-colors cursor-pointer"
-                >
-                  CANCEL TRANSACTION
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );

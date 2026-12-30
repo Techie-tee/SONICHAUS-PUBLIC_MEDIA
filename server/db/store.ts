@@ -3,7 +3,8 @@ import path from 'path';
 import crypto from 'crypto';
 import type { DatabaseSchema, AdminUser, ServiceItem, Booking, PaymentTransaction, EquipmentItem, TeamMember, ProjectItem, Enquiry, ChatbotKnowledge, AuditLog, SiteSettings } from './types.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const BUNDLED_DB_FILE = path.resolve(process.cwd(), 'data', 'database.json');
+const DATA_DIR = process.env.VERCEL ? '/tmp' : path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'database.json');
 
 export function hashPassword(password: string): string {
@@ -868,8 +869,14 @@ class DatabaseStore {
 
   private loadFromDisk() {
     try {
-      if (fs.existsSync(DB_FILE)) {
-        const raw = fs.readFileSync(DB_FILE, 'utf-8');
+      const sourceFile = fs.existsSync(DB_FILE)
+        ? DB_FILE
+        : process.env.VERCEL && fs.existsSync(BUNDLED_DB_FILE)
+          ? BUNDLED_DB_FILE
+          : null;
+
+      if (sourceFile) {
+        const raw = fs.readFileSync(sourceFile, 'utf-8');
         const parsed = JSON.parse(raw);
         // Merge with initial data to ensure all tables exist
         this.data = {
@@ -877,6 +884,9 @@ class DatabaseStore {
           ...parsed,
           siteSettings: { ...initialSeedData.siteSettings, ...(parsed.siteSettings || {}) },
         };
+        if (sourceFile !== DB_FILE) {
+          this.saveToDisk();
+        }
       } else {
         this.saveToDisk();
       }

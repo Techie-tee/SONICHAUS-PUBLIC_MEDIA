@@ -1,3 +1,4 @@
+/// <reference types="node" />
 import express from 'express';
 import { apiRouter } from '../server/api/routes.ts';
 

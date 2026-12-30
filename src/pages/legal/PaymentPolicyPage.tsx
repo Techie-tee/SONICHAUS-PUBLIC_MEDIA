@@ -26,7 +26,7 @@ export default function PaymentPolicyPage() {
           <section className="space-y-2">
             <h2 className="font-display text-lg font-bold text-white">1. Accepted Payment Channels</h2>
             <p>
-              SONICVAULT STUDIOS processes all electronic payments through Paystack. We accept Nigerian Naira (NGN / ₦) debit/credit cards (Mastercard, Visa, Verve), direct bank transfers via Nigerian commercial banks, and authorized USSD codes.
+              We use Paystack for online payments in Nigerian naira (NGN). Paystack displays the available payment methods at checkout. Enter payment details only on the hosted Paystack page.
             </p>
           </section>
 
@@ -40,7 +40,7 @@ export default function PaymentPolicyPage() {
           <section className="space-y-2">
             <h2 className="font-display text-lg font-bold text-white">3. Receipts and VAT Invoices</h2>
             <p>
-              Automated electronic receipts with unique transaction references (`SV_PSTK_...`) are issued immediately upon Paystack verification. Formal corporate VAT tax invoices are generated upon request for registered record labels and corporate production houses.
+              After Paystack verifies a successful payment, keep the payment and booking references on the confirmation page. If you were debited but have no confirmation, contact the studio with your payment reference before trying again. Formal corporate VAT tax invoices are generated upon request for registered record labels and corporate production houses.
             </p>
           </section>
         </div>

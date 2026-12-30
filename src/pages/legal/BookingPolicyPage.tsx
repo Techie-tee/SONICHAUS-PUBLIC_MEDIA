@@ -26,7 +26,7 @@ export default function BookingPolicyPage() {
           <section className="space-y-2">
             <h2 className="font-display text-lg font-bold text-white">1. Deposit Requirement</h2>
             <p>
-              To confirm and lock in studio time on our official calendar, a minimum 50% deposit (or full payment for single-hour bookings) must be completed via Paystack during checkout. Unpaid booking requests remain in pending status and do not hold the room.
+              Pay the deposit shown for your package or the full price through Paystack. We hold the slot for 20 minutes during checkout. Your booking is confirmed after payment verification. If a payment arrives after the hold expires, contact the studio with the payment reference before booking again.
             </p>
           </section>
 
@@ -40,7 +40,7 @@ export default function BookingPolicyPage() {
           <section className="space-y-2">
             <h2 className="font-display text-lg font-bold text-white">3. Cancellations & No-Shows</h2>
             <p>
-              Cancellations made less than 24 hours prior to session commencement, or client no-shows, will forfeit the 50% session deposit to cover reserved engineer and room lockout costs.
+              Cancellations made less than 24 hours prior to session commencement, or client no-shows, will forfeit the session deposit to cover reserved engineer and room lockout costs.
             </p>
           </section>
 

@@ -5,7 +5,7 @@ import { type DatabaseStore, SlotConflict, hashPassword } from '../db/store.ts';
 import { transact } from '../db/persistence.ts';
 import type { AdminUser } from '../db/types.ts';
 import { availability, releaseExpired, validDate } from './calendar.ts';
-import { checkout, paymentMode } from './paystack.ts';
+import { checkout, paymentConfigurationStatus, paymentMode } from './paystack.ts';
 import { json, raw, urlencoded } from 'express';
 
 export const apiRouter = Router();
@@ -484,6 +484,7 @@ apiRouter.get('/admin/metrics', adminEndpoint((_req, db, admin) => {
 
   return reply(200, {
     totalRevenueNgn: totalRevenue,
+    paymentConfiguration: paymentConfigurationStatus(),
     confirmedBookings,
     pendingBookings,
     unreadEnquiries,

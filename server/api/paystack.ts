@@ -8,22 +8,42 @@ import { availability, releaseExpired, validDate } from './calendar.ts';
 const referenceFormat = /^SH-[a-f0-9]{32}$/;
 const productionOrigin = 'https://sonichaus-studios.vercel.app';
 
-function config() {
+type Config = { key: string; signing?: string; live: boolean; origin: string };
+
+// Return a fixed reason to administrators. Never include the input in a message.
+function inspectConfig(): Config | string {
   const key = process.env.PAYSTACK_SECRET_KEY?.trim();
   const signing = process.env.PAYSTACK_WEBHOOK_SECRET?.trim();
-  if (!key || !/^sk_(live|test)_[a-zA-Z0-9]{20,}$/.test(key)) return;
-  if (signing && !/^whsec_\S+$/.test(signing)) return;
+  if (!key) return 'missing_api_secret';
+  if (key.startsWith('pk_')) return 'public_key_in_secret_field';
+  if (key.startsWith('whsec_')) return 'webhook_key_in_secret_field';
+  if (!/^sk_(live|test)_/.test(key)) return 'invalid_secret_prefix';
   const live = key.startsWith('sk_live_');
-  if (live !== (process.env.VERCEL_ENV === 'production')) return;
+  if (!live && process.env.VERCEL_ENV === 'production') return 'test_key_in_production';
+  if (live && process.env.VERCEL_ENV !== 'production') return 'live_key_outside_production';
+  if (!/^sk_(live|test)_[a-zA-Z0-9]{20,}$/.test(key)) return 'invalid_secret_format';
+  if (signing && !/^whsec_\S+$/.test(signing)) return 'invalid_webhook_secret';
   const origin = live ? productionOrigin : process.env.VERCEL_URL
     ? 'https://' + process.env.VERCEL_URL : 'http://localhost:' + (process.env.PORT || 3000);
   return { key, signing, live, origin };
 }
 
-type Config = NonNullable<ReturnType<typeof config>>;
+function config() {
+  const result = inspectConfig();
+  return typeof result === 'string' ? undefined : result;
+}
+
+export function paymentConfigurationStatus() {
+  const result = inspectConfig();
+  return {
+    mode: typeof result === 'string' ? 'disabled' : result.live ? 'live' : 'test',
+    issue: typeof result === 'string' ? result : null,
+    webhookSecretConfigured: !!process.env.PAYSTACK_WEBHOOK_SECRET?.trim(),
+  };
+}
+
 export function paymentMode() {
-  const conf = config();
-  return conf ? (conf.live ? 'live' : 'test') : 'disabled';
+  return paymentConfigurationStatus().mode;
 }
 
 class CheckoutError extends Error {

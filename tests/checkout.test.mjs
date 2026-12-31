@@ -80,12 +80,17 @@ after(async () => {
 
 test('no keys, wrong environment, draft pricing and invalid input fail before a hold', async () => {
   assert.equal((await get('settings')).paymentMode, 'disabled');
+  assert.equal((await api('admin/metrics')).status, 401);
+  assert.equal((await admin('admin/metrics')).paymentConfiguration.issue, 'missing_api_secret');
   assert.equal((await booking()).status, 503);
   process.env.PAYSTACK_SECRET_KEY = fakeKey('live');
   assert.equal((await booking()).status, 503);
   process.env.PAYSTACK_SECRET_KEY = secret;
   process.env.VERCEL_ENV = 'production';
   assert.equal((await booking()).status, 503);
+  const status = (await admin('admin/metrics')).paymentConfiguration;
+  assert.deepEqual(status, { mode: 'disabled', issue: 'test_key_in_production', webhookSecretConfigured: false });
+  assert.equal((await get('settings')).paymentConfiguration, undefined);
   delete process.env.VERCEL_ENV;
   assert.equal((await booking()).status, 409);
   const approve = await api('services/srv_vocal_recording/approve-pricing', {}, { Authorization: 'Bearer ' + token });
@@ -172,6 +177,8 @@ test('production configuration uses the canonical callback and only verified liv
   process.env.VERCEL_ENV = 'production';
   process.env.PAYSTACK_SECRET_KEY = fakeKey('live');
   assert.equal((await get('settings')).paymentMode, 'live');
+  assert.deepEqual((await admin('admin/metrics')).paymentConfiguration,
+    { mode: 'live', issue: null, webhookSecretConfigured: false });
   const { reference } = await (await booking({ date: '2099-05-04' })).json();
   assert.equal(initialized.get(reference).callback_url, 'https://sonichaus-studios.vercel.app/book-session');
   overrides = { domain: 'test' };
